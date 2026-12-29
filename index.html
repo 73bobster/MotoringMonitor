@@ -681,7 +681,7 @@ window.addEventListener('offline', updateSyncNote);
 
 // ── DVLA lookup ──────────────────────────────────────────────────
 // Set after deploying dvla-proxy/ (see README there). Empty = manual entry only.
-const DVLA_PROXY_URL = '';
+const DVLA_PROXY_URL = 'https://mm-dvla-proxy.73bobster.workers.dev';
 let pendingDvla = null; // fields from the latest lookup, saved with the vehicle
 
 function normaliseReg(r){ return String(r||'').toUpperCase().replace(/[^A-Z0-9]/g,''); }
