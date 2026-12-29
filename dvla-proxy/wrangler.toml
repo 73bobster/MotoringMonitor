@@ -1,0 +1,10 @@
+name = "mm-dvla-proxy"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Comma-separated list of sites allowed to call this proxy.
+ALLOWED_ORIGINS = "https://motoringmonitor.cobaltpinksoftware.com"
+# Neon Auth public keys, used to check the signed-in user's token.
+JWKS_URL = "https://ep-holy-dawn-zav24ic8.neonauth.c-2.eu-west-2.aws.neon.tech/neondb/auth/.well-known/jwks.json"
+# DVLA_API_KEY is a secret: set it with `npx wrangler secret put DVLA_API_KEY`.

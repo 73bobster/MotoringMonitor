@@ -154,7 +154,8 @@
     <div class="card">
       <label>Registration</label>
       <input id="v-reg" placeholder="e.g. FD70 XKR">
-      <div class="note-box">Live DVLA lookup isn't connected yet (needs an API key + small proxy). Enter details manually for now.</div>
+      <button class="btn-ghost" id="dvla-lookup-btn" style="margin-top:8px;" onclick="lookupRegistration()">Look up on DVLA</button>
+      <div id="dvla-result" class="note-box" style="display:none;"></div>
       <label>Nickname</label>
       <input id="v-nickname" placeholder="e.g. The Puma">
       <label>Make</label><input id="v-make" placeholder="e.g. Ford">
@@ -677,10 +678,104 @@ async function retrySync(){
 window.addEventListener('online', updateSyncNote);
 window.addEventListener('offline', updateSyncNote);
 
+
+// ── DVLA lookup ──────────────────────────────────────────────────
+// Set after deploying dvla-proxy/ (see README there). Empty = manual entry only.
+const DVLA_PROXY_URL = '';
+let pendingDvla = null; // fields from the latest lookup, saved with the vehicle
+
+function normaliseReg(r){ return String(r||'').toUpperCase().replace(/[^A-Z0-9]/g,''); }
+function mapDvla(d){
+  const fuelMap = {'PETROL':'Petrol','DIESEL':'Diesel','ELECTRICITY':'Electric','HYBRID ELECTRIC':'Hybrid'};
+  const taxMap = {'Taxed':'Taxed','SORN':'SORN','Untaxed':'Untaxed','Not Taxed for on Road Use':'SORN'};
+  const motMap = {'Valid':'Valid','Not valid':'Not valid','No details held by DVLA':'No details held','No results returned':'No details held'};
+  const out = { dvla_checked_at: new Date().toISOString() };
+  if(d.make) out.make = d.make.charAt(0)+d.make.slice(1).toLowerCase();
+  if(d.fuelType && fuelMap[d.fuelType.toUpperCase()]) out.fuel_type = fuelMap[d.fuelType.toUpperCase()];
+  if(d.engineCapacity) out.engine_capacity = String(d.engineCapacity);
+  if(d.yearOfManufacture) out.year_of_manufacture = d.yearOfManufacture;
+  if(d.monthOfFirstRegistration) out.first_registered_date = d.monthOfFirstRegistration+'-01';
+  if(d.colour) out.colour = d.colour.charAt(0)+d.colour.slice(1).toLowerCase();
+  if(d.co2Emissions!=null) out.co2_emissions = d.co2Emissions;
+  if(d.taxStatus && taxMap[d.taxStatus]) out.tax_status = taxMap[d.taxStatus];
+  out.tax_due_date = d.taxDueDate || null;
+  if(d.motStatus && motMap[d.motStatus]) out.mot_status = motMap[d.motStatus];
+  out.mot_due_date = d.motExpiryDate || null;
+  // DVLA says "no details" for cars not yet due a first MOT — use the app's own wording.
+  if(out.mot_status==='No details held' && out.first_registered_date){
+    const due = new Date(out.first_registered_date); due.setFullYear(due.getFullYear()+3);
+    if(due > new Date()){ out.mot_status = 'Not due yet (car under 3 years old)'; out.mot_due_date = due.toISOString().slice(0,10); }
+  }
+  return out;
+}
+async function fetchDvla(reg){
+  if(!DVLA_PROXY_URL) throw new Error('not_configured');
+  if(!navigator.onLine) throw new Error('offline');
+  const sess = await window.NeonCompat.client.auth.getSession();
+  const token = sess && sess.data && sess.data.session ? sess.data.session.access_token : '';
+  let r;
+  try {
+    r = await fetch(DVLA_PROXY_URL, { method:'POST',
+      headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer '+token },
+      body: JSON.stringify({ registrationNumber: reg }) });
+  } catch(e){ throw new Error('offline'); }
+  const body = await r.json().catch(function(){ return {}; });
+  if(!r.ok) throw new Error(body.error || 'dvla_unavailable');
+  return mapDvla(body);
+}
+const DVLA_ERRORS = {
+  not_configured:'DVLA lookup isn\'t set up yet — enter the details manually.',
+  offline:'You\'re offline — enter the details manually, or look up later from the Legal tab.',
+  invalid_registration:'That doesn\'t look like a valid registration. Check it and try again.',
+  not_found:'DVLA has no vehicle with that registration. Check it, or enter the details manually.',
+  rate_limited:'DVLA is busy. Wait a minute and try again, or enter details manually.',
+  unauthorised:'Please sign in again, then retry.'
+};
+function dvlaErrorText(e){ return DVLA_ERRORS[e.message] || 'DVLA lookup is unavailable right now — enter the details manually.'; }
+function dvlaSummary(f){
+  const bits = [f.make, f.fuel_type, f.engine_capacity?f.engine_capacity+' cc':null, f.year_of_manufacture, f.colour].filter(Boolean).join(' · ');
+  return '<b>'+bits+'</b><br>Tax: '+(f.tax_status||'—')+(f.tax_due_date?' (due '+fullDate(f.tax_due_date)+')':'')
+    +'<br>MOT: '+(f.mot_status||'—')+(f.mot_due_date?' (to '+fullDate(f.mot_due_date)+')':'')
+    +'<br><span class="sub">Model isn\'t supplied by DVLA — add it yourself.</span>';
+}
+async function lookupRegistration(){
+  const box = document.getElementById('dvla-result'), btn = document.getElementById('dvla-lookup-btn');
+  const reg = normaliseReg(document.getElementById('v-reg').value);
+  box.style.display='block';
+  if(!reg){ box.textContent = 'Enter a registration first.'; return; }
+  btn.disabled = true; btn.textContent = 'Looking up…'; box.textContent = 'Asking DVLA…';
+  try {
+    const f = await fetchDvla(reg);
+    pendingDvla = f;
+    document.getElementById('v-reg').value = reg;
+    if(f.make) document.getElementById('v-make').value = f.make;
+    if(f.fuel_type) document.getElementById('v-fuel').value = f.fuel_type;
+    if(f.first_registered_date && !document.getElementById('v-first-reg').value) document.getElementById('v-first-reg').value = f.first_registered_date;
+    box.innerHTML = '&#10003; Found. Filled in what DVLA knows — check it, add the model, then save.<br>'+dvlaSummary(f);
+  } catch(e){ box.textContent = dvlaErrorText(e); }
+  btn.disabled = false; btn.textContent = 'Look up on DVLA';
+}
+async function refreshFromDvla(vid){
+  const v = cache.vehicles.find(function(x){return x.id===vid;});
+  const el = document.getElementById('dvla-refresh-msg');
+  if(!v || !v.registration){ if(el) el.textContent='Add a registration to this vehicle first (Edit).'; return; }
+  if(el) el.textContent = 'Asking DVLA…';
+  try {
+    const f = await fetchDvla(normaliseReg(v.registration));
+    delete f.first_registered_date; // DVLA gives month only; keep the exact V5C date the user entered
+    delete f.make; delete f.fuel_type; // don't silently overwrite fields the user may have corrected
+    await DataLayer.saveVehicle(Object.assign({ id: vid }, f));
+    cache = DataLayer.getCache();
+    renderVTabContent();
+  } catch(e){ if(el) el.textContent = dvlaErrorText(e); }
+}
+
 let editingVehicleId = null;
 function showAddVehicle(){
   closeAnyPopover();
   editingVehicleId = null;
+  pendingDvla = null;
+  document.getElementById('dvla-result').style.display='none';
   document.getElementById('av-title').textContent = 'Add a vehicle';
   document.getElementById('av-save-btn').textContent = 'Save vehicle';
   document.getElementById('v-primary-driver').innerHTML = cache.people.map(function(p){return '<option value="'+p.id+'">'+p.nickname+'</option>';}).join('');
@@ -693,6 +788,8 @@ function editCurrentVehicle(){
   const v = cache.vehicles.find(function(x){return x.id===activeVehicleId;});
   if(!v) return;
   editingVehicleId = v.id;
+  pendingDvla = null;
+  document.getElementById('dvla-result').style.display='none';
   document.getElementById('av-title').textContent = 'Edit vehicle';
   document.getElementById('av-save-btn').textContent = 'Save changes';
   document.getElementById('v-primary-driver').innerHTML = cache.people.map(function(p){return '<option value="'+p.id+'" '+(p.id===v.primary_driver_id?'selected':'')+'>'+p.nickname+'</option>';}).join('');
@@ -746,6 +843,11 @@ async function saveVehicleForm(){
     primary_driver_id: document.getElementById('v-primary-driver').value || null,
   };
   if(editingVehicleId) fields.id = editingVehicleId;
+  if(pendingDvla){
+    // User-visible form fields win; DVLA fills the rest.
+    ['engine_capacity','year_of_manufacture','colour','co2_emissions','tax_status','tax_due_date','mot_status','mot_due_date','dvla_checked_at'].forEach(function(k){ if(pendingDvla[k]!==undefined) fields[k]=pendingDvla[k]; });
+    pendingDvla = null;
+  }
   if(selectedOwnership==='leased' || selectedOwnership==='financed'){
     fields.monthly_repayment = parseFloat(document.getElementById('v-monthly').value) || 0;
     fields.term_start = document.getElementById('v-term-start').value || null;
@@ -865,7 +967,7 @@ function renderVTabContent(){
     const motOpts = ['','Valid','Not valid','No details held','Not due yet (car under 3 years old)'];
     const taxSelect = taxOpts.map(function(o){ return '<option value="'+o+'" '+(v.tax_status===o?'selected':'')+'>'+(o||'— Select —')+'</option>'; }).join('');
     const motSelect = motOpts.map(function(o){ return '<option value="'+o+'" '+(v.mot_status===o?'selected':'')+'>'+(o||'— Select —')+'</option>'; }).join('');
-    let motNote = 'Manual entry for now — dropdown values match what DVLA VES will return once live lookup is connected.';
+    let motNote = v.dvla_checked_at ? 'Last checked with DVLA '+fullDate(v.dvla_checked_at)+'. You can still edit these by hand.' : 'Not checked with DVLA yet — use the button below, or enter by hand.';
     if(v.first_registered_date){
       const firstMotDue = new Date(v.first_registered_date); firstMotDue.setFullYear(firstMotDue.getFullYear()+3);
       const isUnder3 = firstMotDue > new Date();
@@ -873,13 +975,23 @@ function renderVTabContent(){
         ? ' This car is under 3 years old — no MOT is required until '+fullDate(firstMotDue.toISOString().slice(0,10))+'.'
         : ' First MOT was due '+fullDate(firstMotDue.toISOString().slice(0,10))+'.';
     }
+    const dvlaCard = (v.engine_capacity||v.colour||v.co2_emissions||v.year_of_manufacture)
+      ? '<div class="card"><p class="section-label">From DVLA</p>'
+        +(v.make?'<div class="history-row"><span>Make</span><span>'+v.make+'</span></div>':'')
+        +(v.colour?'<div class="history-row"><span>Colour</span><span>'+v.colour+'</span></div>':'')
+        +(v.year_of_manufacture?'<div class="history-row"><span>Year of manufacture</span><span>'+v.year_of_manufacture+'</span></div>':'')
+        +(v.engine_capacity?'<div class="history-row"><span>Engine</span><span>'+v.engine_capacity+' cc</span></div>':'')
+        +(v.co2_emissions!=null?'<div class="history-row"><span>CO&#8322; emissions</span><span>'+v.co2_emissions+' g/km</span></div>':'')
+        +'</div>' : '';
     el.innerHTML = '<div class="card"><p class="section-label">Legal status</p>'
       +'<div class="note-box">'+motNote+'</div>'
+      +'<button class="btn-ghost" style="margin-top:0;" onclick="refreshFromDvla(\''+v.id+'\')">Refresh tax &amp; MOT from DVLA</button>'
+      +'<p class="sub" id="dvla-refresh-msg" style="margin:6px 0 0;"></p>'
       +'<label>Tax status</label><select id="edit-tax-status">'+taxSelect+'</select>'
       +'<label>Tax due date</label><input id="edit-tax-due" type="date" value="'+(v.tax_due_date||'')+'">'
       +'<label>MOT status</label><select id="edit-mot-status">'+motSelect+'</select>'
       +'<label>MOT due date</label><input id="edit-mot-due" type="date" value="'+(v.mot_due_date||(v.first_registered_date?(function(){var d=new Date(v.first_registered_date);d.setFullYear(d.getFullYear()+3);return d.toISOString().slice(0,10);})():''))+'">'
-      +'<button class="btn-primary" onclick="saveLegalEdit(\''+v.id+'\')">Save</button></div>';
+      +'<button class="btn-primary" onclick="saveLegalEdit(\''+v.id+'\')">Save</button></div>'+dvlaCard;
   }
 
   if(activeVTab==='insurance'){
