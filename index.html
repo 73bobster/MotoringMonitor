@@ -471,6 +471,7 @@ async function onAuthed(user){
   cache = await DataLayer.refreshFromCloud();
   if(cache.people.length === 0){ showScreen('onboard-screen'); return; }
   showHome();
+  autoRefreshDvla(); // background; never blocks the app
 }
 
 async function saveOnboardPerson(){
@@ -759,6 +760,11 @@ async function lookupRegistration(){
   } catch(e){ box.textContent = dvlaErrorText(e); }
   btn.disabled = false; btn.textContent = 'Look up on DVLA';
 }
+// Only the facts DVLA owns for an existing vehicle; never overwrite make, fuel or the exact V5C date.
+function dvlaRefreshFields(f){
+  const keys=['tax_status','tax_due_date','mot_status','mot_due_date','dvla_checked_at','colour','co2_emissions','engine_capacity','year_of_manufacture'];
+  const out={}; keys.forEach(function(k){ if(f[k]!==undefined) out[k]=f[k]; }); return out;
+}
 async function refreshFromDvla(vid){
   const v = cache.vehicles.find(function(x){return x.id===vid;});
   const el = document.getElementById('dvla-refresh-msg');
@@ -766,12 +772,42 @@ async function refreshFromDvla(vid){
   if(el) el.textContent = 'Asking DVLA…';
   try {
     const f = await fetchDvla(normaliseReg(v.registration));
-    delete f.first_registered_date; // DVLA gives month only; keep the exact V5C date the user entered
-    delete f.make; delete f.fuel_type; // don't silently overwrite fields the user may have corrected
-    await DataLayer.saveVehicle(Object.assign({ id: vid }, f));
+    await DataLayer.saveVehicle(Object.assign({ id: vid }, dvlaRefreshFields(f)));
     cache = DataLayer.getCache();
     renderVTabContent();
   } catch(e){ if(el) el.textContent = dvlaErrorText(e); }
+}
+
+// Automatic refresh: once a day per vehicle, in the background, after sign-in.
+const DVLA_REFRESH_MS = 24*60*60*1000;   // re-check tax/MOT at most daily
+const DVLA_RETRY_MS = 6*60*60*1000;      // after a failed attempt, wait before retrying
+let dvlaAutoRunning = false;
+function readDvlaAttempts(){ try{ return JSON.parse(localStorage.getItem('mm-dvla-attempts')||'{}'); }catch(e){ return {}; } }
+function writeDvlaAttempts(a){ try{ localStorage.setItem('mm-dvla-attempts', JSON.stringify(a)); }catch(e){} }
+async function autoRefreshDvla(){
+  if(dvlaAutoRunning || !DVLA_PROXY_URL || !navigator.onLine) return;
+  dvlaAutoRunning = true;
+  try {
+    const attempts = readDvlaAttempts(), now = Date.now();
+    const due = cache.vehicles.filter(function(v){
+      if(v.archived || !v.registration) return false;
+      if(v.dvla_checked_at && now - new Date(v.dvla_checked_at).getTime() < DVLA_REFRESH_MS) return false;
+      return !(attempts[v.id] && now - attempts[v.id] < DVLA_RETRY_MS);
+    });
+    for(const v of due){
+      attempts[v.id] = Date.now(); writeDvlaAttempts(attempts);
+      try {
+        const f = await fetchDvla(normaliseReg(v.registration));
+        await DataLayer.saveVehicle(Object.assign({ id: v.id }, dvlaRefreshFields(f)));
+        cache = DataLayer.getCache();
+        if(document.getElementById('home-screen').classList.contains('active')) renderHome();
+        else if(document.getElementById('vehicle-detail-screen').classList.contains('active') && activeVehicleId===v.id) renderVTabContent();
+      } catch(e){
+        if(['unauthorised','offline','not_configured'].indexOf(e.message)>=0) break; // no point trying the rest
+      }
+      await new Promise(function(r){ setTimeout(r, 500); });
+    }
+  } finally { dvlaAutoRunning = false; }
 }
 
 let editingVehicleId = null;
@@ -969,6 +1005,8 @@ function renderVTabContent(){
   if(activeVTab==='legal'){
     const taxOpts = ['','Taxed','SORN','Untaxed'];
     const motOpts = ['','Valid','Not valid','No details held','Not due yet (car under 3 years old)'];
+    const locked = !!v.dvla_checked_at && !legalUnlocked[v.id];
+    const dis = locked ? ' disabled' : '';
     const taxSelect = taxOpts.map(function(o){ return '<option value="'+o+'" '+(v.tax_status===o?'selected':'')+'>'+(o||'— Select —')+'</option>'; }).join('');
     const motSelect = motOpts.map(function(o){ return '<option value="'+o+'" '+(v.mot_status===o?'selected':'')+'>'+(o||'— Select —')+'</option>'; }).join('');
     let motNote = v.dvla_checked_at ? 'Last checked with DVLA '+fullDate(v.dvla_checked_at)+'. You can still edit these by hand.' : 'Not checked with DVLA yet — use the button below, or enter by hand.';
@@ -991,11 +1029,14 @@ function renderVTabContent(){
       +'<div class="note-box">'+motNote+'</div>'
       +'<button class="btn-ghost" style="margin-top:0;" onclick="refreshFromDvla(\''+v.id+'\')">Refresh tax &amp; MOT from DVLA</button>'
       +'<p class="sub" id="dvla-refresh-msg" style="margin:6px 0 0;"></p>'
-      +'<label>Tax status</label><select id="edit-tax-status">'+taxSelect+'</select>'
-      +'<label>Tax due date</label><input id="edit-tax-due" type="date" value="'+(v.tax_due_date||'')+'">'
-      +'<label>MOT status</label><select id="edit-mot-status">'+motSelect+'</select>'
-      +'<label>MOT due date</label><input id="edit-mot-due" type="date" value="'+(v.mot_due_date||(v.first_registered_date?(function(){var d=new Date(v.first_registered_date);d.setFullYear(d.getFullYear()+3);return d.toISOString().slice(0,10);})():''))+'">'
-      +'<button class="btn-primary" onclick="saveLegalEdit(\''+v.id+'\')">Save</button></div>'+dvlaCard;
+      +'<label>Tax status</label><select id="edit-tax-status"'+dis+'>'+taxSelect+'</select>'
+      +'<label>Tax due date</label><input id="edit-tax-due" type="date"'+dis+' value="'+(v.tax_due_date||'')+'">'
+      +'<label>MOT status</label><select id="edit-mot-status"'+dis+'>'+motSelect+'</select>'
+      +'<label>MOT due date</label><input id="edit-mot-due" type="date"'+dis+' value="'+(v.mot_due_date||(v.first_registered_date?(function(){var d=new Date(v.first_registered_date);d.setFullYear(d.getFullYear()+3);return d.toISOString().slice(0,10);})():''))+'">'
+      +(locked
+        ? '<p class="sub" style="margin:10px 0 0;">Kept up to date from DVLA automatically. <button class="link-btn" onclick="unlockLegal(\''+v.id+'\')">Edit manually</button></p></div>'
+        : (v.dvla_checked_at ? '<p class="sub" style="margin:10px 0 0;">Manual changes are replaced the next time DVLA is checked (daily).</p>' : '')
+          +'<button class="btn-primary" onclick="saveLegalEdit(\''+v.id+'\')">Save</button></div>')+dvlaCard;
   }
 
   if(activeVTab==='insurance'){
@@ -1092,6 +1133,8 @@ async function uploadDocumentForm(vehicleId){
   }
 }
 
+let legalUnlocked = {};
+function unlockLegal(vid){ legalUnlocked[vid] = true; renderVTabContent(); }
 async function saveLegalEdit(vid){
   await DataLayer.saveVehicle({ id:vid,
     tax_status: document.getElementById('edit-tax-status').value,
