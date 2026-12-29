@@ -750,7 +750,11 @@ async function lookupRegistration(){
     document.getElementById('v-reg').value = reg;
     if(f.make) document.getElementById('v-make').value = f.make;
     if(f.fuel_type) document.getElementById('v-fuel').value = f.fuel_type;
-    if(f.first_registered_date && !document.getElementById('v-first-reg').value) document.getElementById('v-first-reg').value = f.first_registered_date;
+    if(f.first_registered_date){
+      // Keep an exact V5C date only if it agrees with DVLA's registration month; otherwise DVLA wins.
+      const cur = document.getElementById('v-first-reg').value;
+      if(!cur || cur.slice(0,7) !== f.first_registered_date.slice(0,7)) document.getElementById('v-first-reg').value = f.first_registered_date;
+    }
     box.innerHTML = '&#10003; Found. Filled in what DVLA knows — check it, add the model, then save.<br>'+dvlaSummary(f);
   } catch(e){ box.textContent = dvlaErrorText(e); }
   btn.disabled = false; btn.textContent = 'Look up on DVLA';
