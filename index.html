@@ -686,12 +686,21 @@ const DVLA_PROXY_URL = 'https://mm-dvla-proxy.73bobster.workers.dev';
 let pendingDvla = null; // fields from the latest lookup, saved with the vehicle
 
 function normaliseReg(r){ return String(r||'').toUpperCase().replace(/[^A-Z0-9]/g,''); }
+// DVLA sends makes in capitals ("DAF TRUCKS", "LAND ROVER", "MERCEDES-BENZ"). Title-case them,
+// but keep known acronyms in capitals.
+const MAKE_ACRONYMS = ['BMW','MG','DAF','MAN','VW','KTM','GMC','BYD','TVR','JCB','LDV','DS','AC','MAZ','UD'];
+function tidyMake(m){
+  return String(m||'').trim().replace(/[A-Za-z0-9]+/g, function(w){
+    const u = w.toUpperCase();
+    return MAKE_ACRONYMS.indexOf(u)>=0 ? u : u.charAt(0)+u.slice(1).toLowerCase();
+  });
+}
 function mapDvla(d){
   const fuelMap = {'PETROL':'Petrol','DIESEL':'Diesel','ELECTRICITY':'Electric','HYBRID ELECTRIC':'Hybrid'};
   const taxMap = {'Taxed':'Taxed','SORN':'SORN','Untaxed':'Untaxed','Not Taxed for on Road Use':'SORN'};
   const motMap = {'Valid':'Valid','Not valid':'Not valid','No details held by DVLA':'No details held','No results returned':'No details held'};
   const out = { dvla_checked_at: new Date().toISOString() };
-  if(d.make) out.make = d.make.charAt(0)+d.make.slice(1).toLowerCase();
+  if(d.make) out.make = tidyMake(d.make);
   if(d.fuelType && fuelMap[d.fuelType.toUpperCase()]) out.fuel_type = fuelMap[d.fuelType.toUpperCase()];
   if(d.engineCapacity) out.engine_capacity = String(d.engineCapacity);
   if(d.yearOfManufacture) out.year_of_manufacture = d.yearOfManufacture;
